@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aleksandr Alekseenko <29830816+aalexeen@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 22:17:27 -0500
+Subject: [PATCH 21/21] 7.x: t41: make the adapter's own bookkeeping safe with
+ interrupts off
+
+The firmware allocates and frees under its irqsave locks, and
+private_disable_irq() already expects to be called from a hard handler,
+but the allocation xarray and the interrupt bookkeeping lock were taken
+without disabling interrupts. No handler of this firmware reaches them
+today; a firmware that did would deadlock on the same CPU.
+
+Take the allocation xarray's lock and t41_irq_lock with interrupts off,
+and keep __GFP_DMA when a request is turned into an atomic one.
+---
+ 7.x/isp/t41/tx-isp-abi.c | 15 +++++++++------
+ 7.x/isp/t41/txx-funcs.c  | 24 ++++++++++++++++++++----
+ 2 files changed, 29 insertions(+), 10 deletions(-)
+
+diff --git a/7.x/isp/t41/tx-isp-abi.c b/7.x/isp/t41/tx-isp-abi.c
+index 79f346b2..d04ef323 100644
+--- a/7.x/isp/t41/tx-isp-abi.c
++++ b/7.x/isp/t41/tx-isp-abi.c
+@@ -1712,10 +1712,11 @@ static unsigned int t41_irq_quiet[8];
+ 
+ static bool t41_irq_quiet_take(unsigned int irq, bool take)
+ {
++	unsigned long flags;
+ 	bool found = false;
+ 	int i;
+ 
+-	spin_lock(&t41_irq_lock);
++	spin_lock_irqsave(&t41_irq_lock, flags);
+ 	for (i = 0; i < ARRAY_SIZE(t41_irq_quiet); i++) {
+ 		if (t41_irq_quiet[i] == irq) {
+ 			found = true;
+@@ -1724,22 +1725,23 @@ static bool t41_irq_quiet_take(unsigned int irq, bool take)
+ 			break;
+ 		}
+ 	}
+-	spin_unlock(&t41_irq_lock);
++	spin_unlock_irqrestore(&t41_irq_lock, flags);
+ 	return found;
+ }
+ 
+ static void t41_irq_quiet_add(unsigned int irq)
+ {
++	unsigned long flags;
+ 	int i;
+ 
+-	spin_lock(&t41_irq_lock);
++	spin_lock_irqsave(&t41_irq_lock, flags);
+ 	for (i = 0; i < ARRAY_SIZE(t41_irq_quiet); i++) {
+ 		if (!t41_irq_quiet[i]) {
+ 			t41_irq_quiet[i] = irq;
+ 			break;
+ 		}
+ 	}
+-	spin_unlock(&t41_irq_lock);
++	spin_unlock_irqrestore(&t41_irq_lock, flags);
+ }
+ 
+ /*
+@@ -1758,9 +1760,10 @@ static struct {
+ 
+ static void t41_irq_track_set(unsigned int irq, void *dev, bool add)
+ {
++	unsigned long flags;
+ 	int i;
+ 
+-	spin_lock(&t41_irq_lock);
++	spin_lock_irqsave(&t41_irq_lock, flags);
+ 	for (i = 0; i < T41_IRQ_TRACK; i++) {
+ 		if (add && !t41_irq_track[i].irq) {
+ 			t41_irq_track[i].irq = irq;
+@@ -1772,7 +1775,7 @@ static void t41_irq_track_set(unsigned int irq, void *dev, bool add)
+ 			break;
+ 		}
+ 	}
+-	spin_unlock(&t41_irq_lock);
++	spin_unlock_irqrestore(&t41_irq_lock, flags);
+ }
+ 
+ static void t41_irq_track_free_all(void)
+diff --git a/7.x/isp/t41/txx-funcs.c b/7.x/isp/t41/txx-funcs.c
+index d1089dcf..6e5e3581 100644
+--- a/7.x/isp/t41/txx-funcs.c
++++ b/7.x/isp/t41/txx-funcs.c
+@@ -94,20 +94,36 @@ unsigned long t41_jiffies_from_44(unsigned long j)
+  * corrupting 7.x's heap (4.4 let both pass), and what a module that never
+  * ran its teardown left behind is freed when the module exits.
+  */
+-static DEFINE_XARRAY(t41_allocs);
++/* taken with interrupts off: the firmware allocates under its own irqsave locks */
++static DEFINE_XARRAY_FLAGS(t41_allocs, XA_FLAGS_LOCK_IRQ);
+ 
+ static void *t41_alloc_track(void *p)
+ {
+-	if (!ZERO_OR_NULL_PTR(p) && xa_err(xa_store(&t41_allocs, (unsigned long)p, p, GFP_ATOMIC)))
++	unsigned long flags;
++	int err;
++
++	if (ZERO_OR_NULL_PTR(p))
++		return p;
++	xa_lock_irqsave(&t41_allocs, flags);
++	/* GFP_ATOMIC: __xa_store() must not drop the lock to wait for memory */
++	err = xa_err(__xa_store(&t41_allocs, (unsigned long)p, p, GFP_ATOMIC));
++	xa_unlock_irqrestore(&t41_allocs, flags);
++	if (err)
+ 		pr_warn_once("t41-isp: allocation tracking out of memory\n");
+ 	return p;
+ }
+ 
+ bool t41_alloc_untrack(const void *p)
+ {
++	unsigned long flags;
++	void *old;
++
+ 	if (ZERO_OR_NULL_PTR(p))
+ 		return false;
+-	if (xa_erase(&t41_allocs, (unsigned long)p))
++	xa_lock_irqsave(&t41_allocs, flags);
++	old = __xa_erase(&t41_allocs, (unsigned long)p);
++	xa_unlock_irqrestore(&t41_allocs, flags);
++	if (old)
+ 		return true;
+ 	pr_warn_once("t41-isp: dropped a free of %p the firmware did not allocate or freed already\n", p);
+ 	return false;
+@@ -130,7 +146,7 @@ static bool t41_cannot_sleep(void)
+ static gfp_t t41_gfp_here(gfp_t gfp)
+ {
+ 	if (t41_cannot_sleep())
+-		return GFP_ATOMIC | (gfp & (__GFP_ZERO | __GFP_NOWARN));
++		return GFP_ATOMIC | (gfp & (__GFP_ZERO | __GFP_NOWARN | __GFP_DMA));
+ 	return gfp;
+ }
+ 
