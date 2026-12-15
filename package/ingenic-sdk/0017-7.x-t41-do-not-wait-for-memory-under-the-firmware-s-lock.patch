@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Aleksandr Alekseenko <29830816+aalexeen@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 21:30:09 -0500
+Subject: [PATCH 17/17] 7.x: t41: do not wait for memory under the firmware's
+ lock
+
+ispcore_frame_channel_streamon() calls tisp_channel_main_start() with a
+spinlock held and interrupts off, and tisp_msca_normalized() below that
+takes a table with vmalloc() and gives it back with vfree(). The adapter
+served that with kmalloc(GFP_KERNEL), which may sleep to reclaim memory.
+4.4.94 let it pass as long as the allocator did not have to wait; on 7.x
+with DEBUG_ATOMIC_SLEEP it is reported on every stream start:
+
+  BUG: sleeping function called from invalid context at include/linux/sched/mm.h:322
+  in_atomic(): 1, irqs_disabled(): 1, non_block: 0, pid: 644, name: rvd
+
+When the caller cannot sleep, the firmware's allocations are made with
+GFP_ATOMIC and never with vmalloc(), and a vmalloc area freed there is
+handed to a work item.
+---
+ 7.x/isp/t41/tx-isp-abi.c | 20 ++++---------
+ 7.x/isp/t41/tx-isp-abi.h |  3 +-
+ 7.x/isp/t41/txx-funcs.c  | 65 +++++++++++++++++++++++++++++++++++-----
+ 3 files changed, 65 insertions(+), 23 deletions(-)
+
+diff --git a/7.x/isp/t41/tx-isp-abi.c b/7.x/isp/t41/tx-isp-abi.c
+index f7378230..c150f6d5 100644
+--- a/7.x/isp/t41/tx-isp-abi.c
++++ b/7.x/isp/t41/tx-isp-abi.c
+@@ -516,12 +516,8 @@ static void priv_free_irq(unsigned int irq, void *dev_id)
+  */
+ void t41_kfree_44(const void *p)
+ {
+-	if (!t41_alloc_untrack(p))
+-		return;
+-	if (is_vmalloc_addr(p))
+-		vfree(p);
+-	else
+-		kfree(p);
++	if (t41_alloc_untrack(p))
++		t41_free(p);
+ }
+ 
+ static void priv_kfree(void *p)
+@@ -1820,18 +1816,12 @@ int private_kthread_stop(struct task_struct *k) { return kthread_stop(k); }
+ 
+ void *private_vmalloc(unsigned long size)
+ {
+-	if (!size)
+-		return NULL;
+-	return t41_alloc_track_ext(size >= PAGE_SIZE ? vmalloc(size) : kmalloc(size, GFP_KERNEL));
++	return t41_vmalloc(size);
+ }
+ void private_vfree(const void *addr)
+ {
+-	if (!t41_alloc_untrack(addr))
+-		return;
+-	if (is_vmalloc_addr(addr))
+-		vfree(addr);
+-	else
+-		kfree(addr);
++	if (t41_alloc_untrack(addr))
++		t41_free(addr);
+ }
+ void *private_kmalloc(size_t s, gfp_t gfp) { return t41_priv_kmalloc(s, gfp); }
+ void private_kfree(void *p) { t41_kfree_44(p); }
+diff --git a/7.x/isp/t41/tx-isp-abi.h b/7.x/isp/t41/tx-isp-abi.h
+index 5ef52c55..b9fba42c 100644
+--- a/7.x/isp/t41/tx-isp-abi.h
++++ b/7.x/isp/t41/tx-isp-abi.h
+@@ -118,7 +118,8 @@ void t41___iounmap_44(const volatile void __iomem *addr);
+ void t41_kfree_44(const void *p);
+ bool t41_alloc_untrack(const void *p);
+ void t41_alloc_free_all(void);
+-void *t41_alloc_track_ext(void *p);
++void t41_free(const void *p);
++void *t41_vmalloc(unsigned long size);
+ u32 t41___div64_32(u64 *n, u32 base);
+ extern unsigned long t41_mips_io_port_base;
+ void t41_misc_deregister_44(struct miscdevice *misc44);
+diff --git a/7.x/isp/t41/txx-funcs.c b/7.x/isp/t41/txx-funcs.c
+index 2dcf1ea3..ef13b72b 100644
+--- a/7.x/isp/t41/txx-funcs.c
++++ b/7.x/isp/t41/txx-funcs.c
+@@ -21,6 +21,9 @@
+ #include <linux/pfn.h>
+ #include <linux/mm.h>
+ #include <linux/vmalloc.h>
++#include <linux/preempt.h>
++#include <linux/workqueue.h>
++#include <linux/llist.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/timekeeping.h>
+ #include <linux/device.h>
+@@ -110,11 +113,64 @@ bool t41_alloc_untrack(const void *p)
+ 	return false;
+ }
+ 
++/*
++ * The firmware allocates and frees with a spinlock held and interrupts off:
++ * ispcore_frame_channel_streamon() calls tisp_channel_main_start() under its
++ * lock, and tisp_msca_normalized() below that takes a table with vmalloc()
++ * and gives it back with vfree(). 4.4.94 let that pass as long as the
++ * allocator did not have to wait for memory. In such a context the request
++ * must not wait, vmalloc() cannot be used at all, and a vmalloc area is freed
++ * later from a work item.
++ */
++static bool t41_cannot_sleep(void)
++{
++	return in_atomic() || irqs_disabled();
++}
++
++static gfp_t t41_gfp_here(gfp_t gfp)
++{
++	if (t41_cannot_sleep())
++		return GFP_ATOMIC | (gfp & (__GFP_ZERO | __GFP_NOWARN));
++	return gfp;
++}
++
++static LLIST_HEAD(t41_vfree_later);
++
++static void t41_vfree_work_fn(struct work_struct *work)
++{
++	struct llist_node *n, *next;
++
++	llist_for_each_safe(n, next, llist_del_all(&t41_vfree_later))
++		vfree(n);
++}
++static DECLARE_WORK(t41_vfree_work, t41_vfree_work_fn);
++
++/* free what t41_alloc_untrack() let through */
++void t41_free(const void *p)
++{
++	if (!is_vmalloc_addr(p))
++		kfree(p);
++	else if (!t41_cannot_sleep())
++		vfree(p);
++	else if (llist_add((struct llist_node *)p, &t41_vfree_later))
++		schedule_work(&t41_vfree_work);
++}
++
++void *t41_vmalloc(unsigned long size)
++{
++	if (!size)
++		return NULL;
++	if (t41_cannot_sleep())
++		return t41_alloc_track(kmalloc(size, GFP_ATOMIC));
++	return t41_alloc_track(size >= PAGE_SIZE ? vmalloc(size) : kmalloc(size, GFP_KERNEL));
++}
++
+ void t41_alloc_free_all(void)
+ {
+ 	unsigned long idx;
+ 	void *p;
+ 
++	flush_work(&t41_vfree_work);
+ 	xa_for_each(&t41_allocs, idx, p) {
+ 		if (is_vmalloc_addr(p))
+ 			vfree(p);
+@@ -126,7 +182,7 @@ void t41_alloc_free_all(void)
+ 
+ void *t41_priv_kmalloc(size_t s, gfp_t gfp)
+ {
+-	void *addr = t41_alloc_track(kmalloc(s, t41_gfp_from_44(gfp)));
++	void *addr = t41_alloc_track(kmalloc(s, t41_gfp_here(t41_gfp_from_44(gfp))));
+ 
+ 	if (!addr)
+ 		pr_err("%s: kmalloc(%zu) failed\n", __func__, s);
+@@ -149,7 +205,7 @@ void *t41_kmalloc_caches[14] = {
+ 
+ void *t41_kmem_cache_alloc_44(void *cache, gfp_t gfp)
+ {
+-	return t41_alloc_track(kmalloc((unsigned long)cache, t41_gfp_from_44(gfp)));
++	return t41_alloc_track(kmalloc((unsigned long)cache, t41_gfp_here(t41_gfp_from_44(gfp))));
+ }
+ 
+ /* targets of the objcopy --redefine-sym rewrites in the Kbuild */
+@@ -459,8 +515,3 @@ u32 t41___div64_32(u64 *n, u32 base)
+  * mips_io_port_base, which 4.4's MIPS kept at KSEG1; 7.x leaves it 0.
+  */
+ unsigned long t41_mips_io_port_base = 0xa0000000;
+-
+-void *t41_alloc_track_ext(void *p)
+-{
+-	return t41_alloc_track(p);
+-}
