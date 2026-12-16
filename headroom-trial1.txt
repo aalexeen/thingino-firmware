@@ -1,0 +1,19 @@
+Phase D, memory headroom, 2026-12-15 23:17:53 - 2026-12-16 00:03:32 EST (marks in phases.log; data in wyzecam.* of the local PostgreSQL).
+hatest (period_ms=100 orders=0x0e hold=8 burst=1) on both, 1 GiB downloads alternating, RTSP, recording; /tmp filled by 4 MB every 7 min.
+cam3-ref came into the phase with its reserve (1 pageblock, 4 MB) from phase B1; cam2-patched has no reserve.
+
+fill   cam2-patched (patch, no reserve)                    cam3-ref (no patch, 4 MB reserve)
+ 4 MB  MemAvailable 24.8 MB, MemFree 2.1; o2 38 % o3 99.8 %  24.4 MB, MemFree 6.0; o2 0 % o3 0 %
+ 8 MB  20.8; o2 41 % o3 100 %                                20.0; 0 % / 0 %
+12 MB  16.5; o2 40 % o3 99.9 %                               16.1; 0 % / 0 %
+16 MB  12.5; o2 10 % o3 93 %                                 11.8; 0 % / 0 %
+20 MB  8.8; o2 0 % o3 62 %; whole step fine, downloads 5.3   sample stream silent 3 min into the step (23:49:26), ssh banner
+       MB/s                                                  timeouts, download refused 23:50:14 (rc 7), camera reset itself
+                                                             at ~23:50:38 (cause not in the log: the kmsg stream was already dead)
+24 MB  sample stream silent 2.5 min into the step, ssh       (not filled further; after its reset the collector reloaded the
+       banner timeouts 23:59-00:03, a download took 293 s    module and the reserve was back 15 s later, at 23:51:08)
+       (3.67 MB/s) but completed; answered ping; NO reset;
+       recovered at once when the fill was removed by hand
+(o2/o3 = share of failed hatest requests of order 2/3 in the step; order 1 never failed on either.)
+No OOM report and no "page allocation failure" in either kernel log: both cameras went into thrashing, not into the OOM killer.
+One trial, one camera per kernel.

@@ -1,0 +1,21 @@
+Phase D, memory headroom, second trial, 2026-12-16 09:30:17 - 10:13:23 EST (marks in phases.log, output headroom2.out).
+Kernels swapped against the first trial: cam2-ref has no patch and came in with a 4 MB reserve (appeared 08:59:42,
+228 min into B1 of the fourth module run); cam3-patched has the patch and no reserve.
+hatest (period_ms=100 orders=0x0e hold=8 burst=1) on both, 1 GiB downloads alternating, RTSP, recording; /tmp +4 MB every 7 min.
+
+fill   cam2-ref (no patch, 4 MB reserve)                      cam3-patched (patch, no reserve)
+ 4 MB  MemAvailable 25.3 MB at the step start; fine           24.2 MB; fine
+ 8 MB  20.7; fine                                             20.8; fine
+12 MB  16.8; fine                                             16.4; fine
+16 MB  12.1; fine                                             12.3; fine
+20 MB  7.2; last sample 10:01:58 (3 min into the step):       7.3; whole step fine, downloads 5.15-5.34 MB/s
+       MemFree 5.5 MB, MemAvailable 8.2 MB; then silent,
+       ssh did not let in (fill not removed in 12 tries),
+       download failed (rc 56), camera reset itself ~10:06:04
+24 MB  (not filled)                                           4.6; last sample 10:10:38 (4.5 min into the step), silent;
+                                                              OOM killer (invoked by ric) killed a cgi helper and uhttpd;
+                                                              two downloads failed; NO reset; fill removed 10:13:23
+No "page allocation failure" in either kernel log.
+Same outcome as the first trial with the kernels on the other cameras: the kernel with the reserve gives out one
+4 MB step earlier (20 MB against 24 MB) and resets; the patched kernel does not reset.
+After the trial: collector stopped 10:14, both cameras rebooted clean (no module, pageblocks 3/12/1/0, clocks right, recording).
