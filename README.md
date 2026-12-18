@@ -14,7 +14,7 @@ patch and one without. After two runs the firmware was swapped between the camer
 - `hatest/hatest.c`, `hatest/Makefile` — the test module (out-of-tree, built against the camera's
   kernel tree; nothing is written to flash).
 - `sampler.sh` — what was read on the camera every 5 s (`/proc/meminfo`, `/proc/buddyinfo`,
-  `/proc/pagetypeinfo`, `/proc/zoneinfo`, `/proc/hatest`) and every minute (recorder, Wi-Fi, card,
+  `/proc/pagetypeinfo`, `/proc/vmstat`, `/proc/hatest`) and every minute (recorder, Wi-Fi, card,
   CPU, network counters).
 - `headroom-trial1.txt`, `headroom-trial2.txt` — the two tmpfs-fill trials.
 
@@ -28,7 +28,7 @@ over HTTP (5.3 MB/s over Wi-Fi), the two cameras in turn. Every 10 minutes 20 JP
 
 `insmod hatest.ko period_ms=100 orders=0x0e hold=8 burst=1`: from a timer, one
 `alloc_pages(GFP_ATOMIC | __GFP_NOWARN, order)` per tick, the order cycling through 1, 2, 3; the
-last 8 blocks of each order are held. Counters per order in `/proc/hatest`. This is the method of
+blocks of the last 8 ticks (about 0.8 s) are held. Counters per order in `/proc/hatest`. This is the method of
 the commit that introduced the reserve (0aaa29a56e4f), scaled down.
 
 ## Runs
